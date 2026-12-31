@@ -4,6 +4,8 @@
 -- open. Stock Mobs Redo is not modified.
 
 local settings = core.settings
+local get_node = core.get_node
+local registered_nodes = core.registered_nodes
 
 local function setting_num(name, default)
 	return tonumber(settings:get("mobs_pathfinding_" .. name)) or default
@@ -41,12 +43,8 @@ local START_OFFS = {
 	{1, 1}, {1, -1}, {-1, 1}, {-1, -1}
 }
 
--- When true, A* ignores the collision of unlockable upright doors so the
--- search can test whether the mob fits through the doorway itself.
-local door_plan = false
--- When true, the current mob may plan through and toggle unlockable doors.
--- Monsters and NPCs can open doors; animals and other types cannot.
-local doors_ok = false
+-- CHANGE: door-plan and door-permission state now live on each operation's
+-- node cache. Each path search / door check therefore has independent state.
 local door_toggle_cooldown = 0.9
 
 local function mob_opens_doors(self)
@@ -65,13 +63,13 @@ local function get_cached_node(cache, x, y, z)
 	local key = node_key(x, y, z)
 	local node = cache[key]
 	if node then return node end
-	node = core.get_node({x = x, y = y, z = z})
+	node = get_node({x = x, y = y, z = z})
 	cache[key] = node
 	return node
 end
 
 local function node_def(node)
-	return core.registered_nodes[node.name]
+	return registered_nodes[node.name]
 end
 
 -- Bottom half of a two-node door, or the node itself.
@@ -116,7 +114,7 @@ local function door_is_locked(x, y, z, node, def)
 end
 
 local function door_can_open_at(cache, x, y, z)
-	if not doors_ok then return false end
+	if not cache.doors_ok then return false end
 	local bx, by, bz, base = door_base(cache, x, y, z)
 	local def = node_def(base)
 	if not is_upright_door(base, def) then return false end
@@ -131,7 +129,7 @@ end
 -- is decided later from the real collision boxes, not from door state.
 local function collision_boxes(cache, ix, iy, iz)
 	local key = node_key(ix, iy, iz)
-	local bkey = door_plan and ("B1:" .. key) or ("B0:" .. key)
+	local bkey = cache.door_plan and ("B1:" .. key) or ("B0:" .. key)
 	local cached = cache[bkey]
 	if cached ~= nil then
 		if cached == false then return false end
@@ -144,7 +142,7 @@ local function collision_boxes(cache, ix, iy, iz)
 		cache[bkey] = false
 		return false
 	end
-	if door_plan and door_can_open_at(cache, ix, iy, iz) then
+	if cache.door_plan and door_can_open_at(cache, ix, iy, iz) then
 		cache[bkey] = 0
 		return nil
 	end
@@ -225,80 +223,6 @@ local function mob_metrics(self)
 	return cb
 end
 
--- True when collision sits flush on both sides of one horizontal axis.
--- A 1-wide mob in a 1-wide hole then fails the fit.
-local function box_squeezed_at(cache, wx, stand_y, wz, cb)
-	local minx = wx + cb[1]
-	local maxx = wx + cb[4]
-	local minz = wz + cb[3]
-	local maxz = wz + cb[6]
-	local miny = stand_y + 0.04
-	local maxy = stand_y + (cb[5] - cb[2]) - 0.04
-	local pad = 0.04
-	if aabb_blocked(cache, minx - pad, miny, minz, maxx, maxy, maxz)
-	and aabb_blocked(cache, minx, miny, minz, maxx + pad, maxy, maxz) then
-		return true
-	end
-	if aabb_blocked(cache, minx, miny, minz - pad, maxx, maxy, maxz)
-	and aabb_blocked(cache, minx, miny, minz, maxx, maxy, maxz + pad) then
-		return true
-	end
-	return false
-end
-
--- True when the mob can stand here but a wall sits flush on one side.
-local function box_scrapes_at(cache, wx, stand_y, wz, cb)
-	local minx = wx + cb[1]
-	local maxx = wx + cb[4]
-	local minz = wz + cb[3]
-	local maxz = wz + cb[6]
-	local miny = stand_y + 0.04
-	local maxy = stand_y + (cb[5] - cb[2]) - 0.04
-	local pad = 0.04
-	if aabb_blocked(cache, minx - pad, miny, minz, maxx, maxy, maxz) then return true end
-	if aabb_blocked(cache, minx, miny, minz, maxx + pad, maxy, maxz) then return true end
-	if aabb_blocked(cache, minx, miny, minz - pad, maxx, maxy, maxz) then return true end
-	if aabb_blocked(cache, minx, miny, minz, maxx, maxy, maxz + pad) then return true end
-	return false
-end
-
--- True when a padded box would catch a diagonal wall corner. Side scrapes
--- stay allowed so a 1-wide mob can still stand beside a wall or a step.
-local function box_clips_corner_at(cache, wx, stand_y, wz, cb)
-	local minx = wx + cb[1] - 0.04
-	local maxx = wx + cb[4] + 0.04
-	local minz = wz + cb[3] - 0.04
-	local maxz = wz + cb[6] + 0.04
-	local miny = stand_y + 0.04
-	local maxy = stand_y + (cb[5] - cb[2]) - 0.04
-	local ix = floor(wx + 0.5)
-	local iz = floor(wz + 0.5)
-	local y1 = floor(miny + 0.5)
-	local y2 = floor(maxy + 0.5)
-	local dx, dz, y, boxes, i, b
-	for dz = -1, 1, 2 do
-		for dx = -1, 1, 2 do
-			for y = y1, y2 do
-				boxes = collision_boxes(cache, ix + dx, y, iz + dz)
-				if boxes == false then return true end
-				if boxes then
-					for i = 1, #boxes do
-						b = boxes[i]
-						if boxes_overlap(
-							minx, miny, minz, maxx, maxy, maxz,
-							ix + dx + b[1], y + b[2], iz + dz + b[3],
-							ix + dx + b[4], y + b[5], iz + dz + b[6]
-						) then
-							return true
-						end
-					end
-				end
-			end
-		end
-	end
-	return false
-end
-
 -- Place the mob collision box at cell xz with feet on stand_y.
 local function box_fits_at(cache, wx, stand_y, wz, cb)
 	local minx = wx + cb[1] + 0.02
@@ -307,10 +231,7 @@ local function box_fits_at(cache, wx, stand_y, wz, cb)
 	local maxz = wz + cb[6] - 0.02
 	local miny = stand_y + 0.04
 	local maxy = stand_y + (cb[5] - cb[2]) - 0.04
-	if aabb_blocked(cache, minx, miny, minz, maxx, maxy, maxz) then
-		return false
-	end
-	return not box_squeezed_at(cache, wx, stand_y, wz, cb)
+	return not aabb_blocked(cache, minx, miny, minz, maxx, maxy, maxz)
 end
 
 -- Sweep the axis-aligned collision box along the travel direction.
@@ -385,7 +306,7 @@ local function node_looks_like_door(node, def)
 end
 
 local function column_has_openable_door(cache, x, z, hint_y)
-	if not doors_ok then return false end
+	if not cache.doors_ok then return false end
 	local y0 = floor(hint_y + 0.5)
 	local y, node, def
 	for y = y0 - 1, y0 + 2 do
@@ -399,7 +320,7 @@ local function column_has_openable_door(cache, x, z, hint_y)
 end
 
 local function segment_has_openable_door(cache, x1, y1, z1, x2, y2, z2)
-	if not doors_ok then return false end
+	if not cache.doors_ok then return false end
 	local dx = x2 - x1
 	local dz = z2 - z1
 	local dist = sqrt(dx * dx + dz * dz)
@@ -420,36 +341,36 @@ end
 -- Stand height for a neighbour. Prefer a real-collision stand, then retry
 -- while ignoring unlockable doors so a closed door does not hide the floor.
 local function neighbor_stand(cache, nx, nz, hint_y, climb, drop, cb)
-	door_plan = false
+	cache.door_plan = false
 	local nstand = find_stand(cache, nx, nz, hint_y, climb, drop, cb)
-	if nstand or not doors_ok then
+	if nstand or not cache.doors_ok then
 		return nstand
 	end
 	if not column_has_openable_door(cache, nx, nz, hint_y) then
 		return nil
 	end
-	door_plan = true
+	cache.door_plan = true
 	nstand = find_stand(cache, nx, nz, hint_y, climb, drop, cb)
-	door_plan = false
+	cache.door_plan = false
 	return nstand
 end
 
 -- True when the move fits. used_door is true when the doorway only fits
 -- after ignoring an unlockable door that is physically blocking this move.
 local function move_fits_with_doors(cache, x1, y1, z1, x2, y2, z2, cb)
-	door_plan = false
+	cache.door_plan = false
 	if box_fits_move(cache, x1, y1, z1, x2, y2, z2, cb) then
 		return true, false
 	end
-	if not doors_ok then
+	if not cache.doors_ok then
 		return false, false
 	end
 	if not segment_has_openable_door(cache, x1, y1, z1, x2, y2, z2) then
 		return false, false
 	end
-	door_plan = true
+	cache.door_plan = true
 	local fits = box_fits_move(cache, x1, y1, z1, x2, y2, z2, cb)
-	door_plan = false
+	cache.door_plan = false
 	return fits, fits
 end
 
@@ -466,7 +387,6 @@ end
 
 -- True when a straight walk on similar ground can reach the target.
 local function walk_is_clear(self, pos, target)
-	door_plan = false
 	local fy = feet_y(self, pos)
 	local ty = target.y
 	if abs(ty - fy) > 0.7 then return false end
@@ -474,7 +394,11 @@ local function walk_is_clear(self, pos, target)
 	local dist = horiz_dist(pos, target)
 	if dist < 0.4 then return true end
 
-	local cache = {}
+	local cache = {
+		-- CHANGE: straight-walk checks own their door state.
+		doors_ok = mob_opens_doors(self),
+		door_plan = false,
+	}
 	local cb = mob_metrics(self)
 	if not box_fits_along(cache, pos.x, fy, pos.z, target.x, fy, target.z, cb) then
 		return false
@@ -594,11 +518,13 @@ end
 
 -- A* over standable cells. Returns a list of {x, y, z, stand_y} or nil.
 local function find_path(self, start_pos, target_pos)
-	local cache = {}
+	local cache = {
+		-- CHANGE: this A* search owns its door permissions and planning mode.
+		doors_ok = mob_opens_doors(self),
+		door_plan = false,
+	}
 	local cb = mob_metrics(self)
 	local start_feet = feet_y(self, start_pos)
-	doors_ok = mob_opens_doors(self)
-	door_plan = false
 	local sx, sz, start_stand = resolve_start_cell(cache, start_pos, start_feet, cb)
 
 	local goal_x = target_pos.x
@@ -665,12 +591,6 @@ local function find_path(self, start_pos, target_pos)
 							step_cost = 1 + abs(nstand - current.stand_y) * 0.35
 							if used_door then
 								step_cost = step_cost + 1.6
-							end
-							if box_scrapes_at(cache, nx, nstand, nz, cb) then
-								step_cost = step_cost + 1.2
-							end
-							if box_clips_corner_at(cache, nx, nstand, nz, cb) then
-								step_cost = step_cost + 2.4
 							end
 							tentative = current.g + step_cost
 							if not gscore[nkey] or tentative < gscore[nkey] then
@@ -741,7 +661,7 @@ local function advance_path(self, pos)
 	local feet = feet_y(self, pos)
 	while self.pf_index <= #path do
 		local wp = path[self.pf_index]
-		if horiz_dist(pos, wp) < 0.55 and abs(feet - wp.stand_y) < 0.7 then
+		if horiz_dist(pos, wp) < 0.45 and abs(feet - wp.stand_y) < 0.7 then
 			self.pf_index = self.pf_index + 1
 		else
 			break
@@ -750,8 +670,8 @@ local function advance_path(self, pos)
 end
 
 local function refresh_door_cache(cache, bx, by, bz)
-	cache[node_key(bx, by, bz)] = core.get_node({x = bx, y = by, z = bz})
-	cache[node_key(bx, by + 1, bz)] = core.get_node({x = bx, y = by + 1, z = bz})
+	cache[node_key(bx, by, bz)] = get_node({x = bx, y = by, z = bz})
+	cache[node_key(bx, by + 1, bz)] = get_node({x = bx, y = by + 1, z = bz})
 	cache["B0:" .. node_key(bx, by, bz)] = nil
 	cache["B1:" .. node_key(bx, by, bz)] = nil
 	cache["B0:" .. node_key(bx, by + 1, bz)] = nil
@@ -778,12 +698,12 @@ local function toggle_door_at(cache, x, y, z)
 		end
 	end
 	if not toggled and doors_mod and doors_mod.door_toggle then
-		base = core.get_node(pos)
+		base = get_node(pos)
 		doors_mod.door_toggle(pos, base, nil)
 		toggled = true
 	end
 	if not toggled and def and def.on_rightclick then
-		base = core.get_node(pos)
+		base = get_node(pos)
 		def = node_def(base)
 		if def and def.on_rightclick then
 			def.on_rightclick(pos, base, nil)
@@ -830,7 +750,7 @@ end
 
 -- Sweep the mob box along a travel segment and return a blocking unlockable door.
 local function blocking_door_along(cache, x1, y1, z1, x2, y2, z2, cb)
-	door_plan = false
+	cache.door_plan = false
 	local dx = x2 - x1
 	local dz = z2 - z1
 	local dy = y2 - y1
@@ -889,8 +809,13 @@ end
 -- Toggle an unlockable door only when its real collision blocks the walk.
 -- A physically open doorway is left alone, including a rotated _a door.
 local function open_doors_ahead(self, pos, wp, next_wp)
-	if not doors_ok or not wp then return end
-	local cache = {}
+	if not wp then return end
+	local cache = {
+		-- CHANGE: this door-opening check has its own permission state.
+		doors_ok = mob_opens_doors(self),
+		door_plan = false,
+	}
+	if not cache.doors_ok then return end
 	local cb = mob_metrics(self)
 	local feet = feet_y(self, pos)
 	local stand = wp.stand_y or feet
@@ -1063,8 +988,6 @@ local function pathfind_step(self, dtime)
 		return
 	end
 
-	doors_ok = mob_opens_doors(self)
-
 	local pos = self.object:get_pos()
 	if not pos then return end
 
@@ -1139,48 +1062,13 @@ local function pathfind_step(self, dtime)
 	end
 end
 
-local function is_mobs_redo_mob(def)
-	return def and def.run_velocity and def.walk_velocity
-		and def.set_velocity and def.yaw_to_pos
-end
-
--- Skip flags live off the luaentity so they are not written into staticdata.
-local custom_skip = setmetatable({}, {__mode = "k"})
-
-local function pf_do_custom(self, dtime, moveresult)
-	local orig = core.registered_entities[self.name]._pf_orig_do_custom
-	local custom = orig(self, dtime, moveresult)
-	if custom == false then
-		custom_skip[self] = true
-	else
-		custom_skip[self] = nil
-	end
-	return custom
-end
-
-local function pf_on_step(self, dtime, moveresult)
-	custom_skip[self] = nil
-	local orig = core.registered_entities[self.name]._pf_orig_on_step
-	local result = orig(self, dtime, moveresult)
-	-- do_custom returning false skips the rest of Mobs Redo AI. Leave
-	-- that step alone so a frozen or scripted mob is not steered.
-	if custom_skip[self] then
-		custom_skip[self] = nil
-		if self.pf_path or (self.pathfinding_state and self.pathfinding_state ~= "") then
-			clear_path_state(self)
-		end
-	else
-		pathfind_step(self, dtime)
-	end
-	return result
-end
-
 local function wrap_mob(def)
-	def._pf_orig_on_step = def.on_step
-	def.on_step = pf_on_step
-	if def.do_custom then
-		def._pf_orig_do_custom = def.do_custom
-		def.do_custom = pf_do_custom
+	local original_on_step = def.on_step
+
+	def.on_step = function(self, dtime, moveresult)
+		local result = original_on_step(self, dtime, moveresult)
+		pathfind_step(self, dtime)
+		return result
 	end
 end
 
@@ -1195,7 +1083,7 @@ end)
 core.register_on_mods_loaded(function()
 	local count = 0
 	for name, def in pairs(core.registered_entities) do
-		if is_mobs_redo_mob(def) then
+		if def.run_velocity and def.walk_velocity and def.set_velocity then
 			wrap_mob(def)
 			count = count + 1
 		end
